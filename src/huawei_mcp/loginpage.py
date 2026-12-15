@@ -61,9 +61,18 @@ type the code in the box below and press <b>Send</b>, then click OK / TRUST on t
     return {x: (e.clientX - r.left) * shot.naturalWidth / r.width,
             y: (e.clientY - r.top) * shot.naturalHeight / r.height};
   }
+  // Events must reach the server in order (a click is "down" then "up"), so they are
+  // chained one after the other. Mouse moves are dropped when the queue is backed up.
+  let chain = Promise.resolve(), pending = 0;
   function send(ev) {
-    return post("/login/event", ev).then(s => { if (s.logged_in) setStatus("logged in"); return s; })
-      .catch(() => setStatus("connection error"));
+    if (ev.type === "move" && pending > 1) return chain;
+    pending++;
+    chain = chain
+      .then(() => post("/login/event", ev))
+      .then(s => { if (s.logged_in) setStatus("logged in"); })
+      .catch(() => setStatus("connection error"))
+      .finally(() => { pending--; });
+    return chain;
   }
 
   shot.addEventListener("pointerdown", e => {
