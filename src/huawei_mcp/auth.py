@@ -12,12 +12,17 @@ its profile directory (the trust cookie) is persisted on a mounted volume.
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+import httpx
 from playwright.sync_api import Page, sync_playwright
+
+log = logging.getLogger(__name__)
 
 TRAINING_CAMP_URL = "https://health.cloud.huawei.com/TrainingCamp"
 USER_AGENT = (
@@ -29,6 +34,17 @@ CODE_PLACEHOLDER = re.compile("code", re.I)
 
 # Maps Huawei's numeric "site" to the client.py region key.
 SITE_TO_REGION = {1: "drcn", 5: "dra", 7: "dre"}
+
+# The Huawei ID login host (id5 / id7 ...) tells which region the account lives in.
+ID_HOST = re.compile(r"//id(\d+)\.cloud\.huawei\.com")
+
+# health.cloud.huawei.com is geo-routed. Some nodes (e.g. Europe) answer the
+# TrainingCamp H5 page with a 404 "Failed to find h5 package info". The mainland
+# China nodes serve it, so we can pin the hostname to one of them. Candidate IPs
+# are looked up through DNS-over-HTTPS with a China EDNS client subnet.
+HEALTH_HOST = "health.cloud.huawei.com"
+DOH_URL = "https://dns.google/resolve"
+CN_CLIENT_SUBNET = "202.108.0.0/24"
 
 
 class LoginError(Exception):
@@ -71,6 +87,11 @@ class LoginManager:
         self._ctx = None
         self._token: Token | None = None
         self._pending_page: Page | None = None  # page parked at the verify modal
+        # Optional pin of health.cloud.huawei.com to a specific node IP.
+        self._host_ip: str | None = os.environ.get("HUAWEI_HEALTH_IP") or None
+        # Region override: env var wins, otherwise inferred from the ID host seen at login.
+        hint = os.environ.get("HUAWEI_REGION") or None
+        self._region_hint: str | None = hint if hint in SITE_TO_REGION.values() else None
 
     def _run(self, fn, *args):
         return self._exec.submit(fn, *args).result()
@@ -79,10 +100,15 @@ class LoginManager:
 
     def _context(self):
         if self._ctx is None:
-            self._pw = sync_playwright().start()
+            if self._pw is None:
+                self._pw = sync_playwright().start()
+            args = []
+            if self._host_ip:
+                args.append(f"--host-resolver-rules=MAP {HEALTH_HOST} {self._host_ip}")
             self._ctx = self._pw.chromium.launch_persistent_context(
                 self._profile_dir,
                 headless=self._headless,
+                args=args,
                 user_agent=USER_AGENT,
                 viewport={"width": 1280, "height": 900},
                 locale="en-US",
@@ -117,8 +143,8 @@ class LoginManager:
                 pass
         return False
 
-    @staticmethod
-    def _read_token(page: Page) -> Token | None:
+    def _read_token(self, page: Page) -> Token | None:
+        self._note_region(page)
         try:
             d = page.evaluate(
                 "() => ({t: sessionStorage.getItem('accessToken'),"
@@ -131,7 +157,18 @@ class LoginManager:
             return None
         expires_at = int(d["e"]) / 1000 if d.get("e") else time.time() + 3000
         region = SITE_TO_REGION.get(int(d["s"]), "dra") if d.get("s") else "dra"
+        # The page may have been served by a different region's node than the one the
+        # account lives in; trust the ID host / explicit override over the stored site.
+        region = self._region_hint or region
         return Token(value=d["t"], expires_at=expires_at, region=region)
+
+    def _note_region(self, page: Page) -> None:
+        """Remember the account's region from the Huawei ID host (id5 -> dra, id7 -> dre)."""
+        if os.environ.get("HUAWEI_REGION"):
+            return
+        m = ID_HOST.search(self._safe(lambda: page.url, "") or "")
+        if m and (region := SITE_TO_REGION.get(int(m.group(1)))):
+            self._region_hint = region
 
     def _captcha_visible(self, page: Page) -> bool:
         for sel in ("[class*=yidun]", "iframe[src*=captcha]", "#capaccount"):
@@ -151,9 +188,53 @@ class LoginManager:
     def _has_phone_field(self, page: Page) -> bool:
         return bool(self._safe(lambda: page.query_selector("input[placeholder*='Phone']")))
 
+    def _page(self) -> Page:
+        ctx = self._context()
+        return ctx.pages[0] if ctx.pages else ctx.new_page()
+
+    @staticmethod
+    def _goto_training_camp(page: Page) -> int:
+        resp = page.goto(TRAINING_CAMP_URL, wait_until="domcontentloaded", timeout=60000)
+        return resp.status if resp else 0
+
+    def _restart_context(self, host_ip: str | None) -> None:
+        """Relaunch the browser (same trusted profile), optionally pinning the health host."""
+        self._host_ip = host_ip
+        try:
+            self._ctx and self._ctx.close()
+        except Exception:
+            pass
+        self._ctx = None
+        self._pending_page = None
+
+    @staticmethod
+    def _china_node_ips() -> list[str]:
+        try:
+            r = httpx.get(
+                DOH_URL,
+                params={"name": HEALTH_HOST, "type": "A", "edns_client_subnet": CN_CLIENT_SUBNET},
+                timeout=10,
+            )
+            return [a["data"] for a in r.json().get("Answer", []) if a.get("type") == 1]
+        except Exception:
+            log.warning("DNS-over-HTTPS lookup of %s failed", HEALTH_HOST, exc_info=True)
+            return []
+
     def _open_login_form(self) -> Page:
-        page = self._context().pages[0] if self._context().pages else self._context().new_page()
-        page.goto(TRAINING_CAMP_URL, wait_until="domcontentloaded", timeout=60000)
+        page = self._page()
+        status = self._goto_training_camp(page)
+        if status == 404 and not self._host_ip:
+            # This node does not host the H5 login app: pin to a node that does.
+            for ip in self._china_node_ips():
+                log.info("TrainingCamp returned 404; retrying through node %s", ip)
+                self._restart_context(ip)
+                page = self._page()
+                if self._goto_training_camp(page) != 404:
+                    break
+            else:
+                self._restart_context(None)
+                page = self._page()
+                self._goto_training_camp(page)
         page.wait_for_timeout(3000)
         tok = self._read_token(page)  # session may still be alive
         if tok and tok.valid:
