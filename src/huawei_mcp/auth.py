@@ -310,7 +310,13 @@ class LoginManager:
             if tok := self._read_token(page):
                 self._token = tok
                 return tok
-        raise LoginError("Silent login did not produce a token")
+        raise LoginError("Silent login did not produce a token. " + self._page_snapshot(page))
+
+    def _page_snapshot(self, page: Page) -> str:
+        """Short description of what the page currently shows (for error messages)."""
+        url = (self._safe(lambda: page.url, "") or "").split("?")[0]
+        text = self._safe(lambda: page.inner_text("body"), "") or ""
+        return f"[url={url} body={' '.join(text.split())[:300]!r}]"
 
     def _too_many_attempts(self, page: Page) -> bool:
         body = self._safe(lambda: page.inner_text("body"), "") or ""
