@@ -8,6 +8,7 @@ submit_sms_code. Data requests use httpx with the current token.
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import os
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -16,11 +17,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from . import queries
 from .analysis import compute_session_metrics, summarize_activity_detail
 from .auth import CaptchaRequired, CodeRequired, LoginError, LoginManager
 from .client import HuaweiClient, HuaweiError, HuaweiHTTPError
+from .loginpage import LOGIN_HTML
 
 PROFILE_DIR = os.environ.get("HUAWEI_PROFILE_DIR", "/data/profile")
 
@@ -114,6 +118,49 @@ def submit_sms_code(code: str) -> dict:
         return _get_manager().submit_sms_code(code)
     except LoginError as e:
         raise ToolError(str(e))
+
+
+# --- /login helper page (captcha / SMS code done by a human) ------------------
+# Not MCP tools: plain HTTP routes next to /mcp. Keep the whole site behind HTTP auth.
+
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+@mcp.custom_route("/login", methods=["GET"])
+async def login_page(request: Request) -> Response:
+    return HTMLResponse(LOGIN_HTML, headers=_NO_STORE)
+
+
+@mcp.custom_route("/login/shot.png", methods=["GET"])
+async def login_shot(request: Request) -> Response:
+    png = await asyncio.to_thread(_get_manager().remote_screenshot)
+    if not png:
+        return Response(status_code=204, headers=_NO_STORE)
+    return Response(png, media_type="image/png", headers=_NO_STORE)
+
+
+@mcp.custom_route("/login/state", methods=["GET"])
+async def login_state(request: Request) -> Response:
+    return JSONResponse(await asyncio.to_thread(_get_manager().remote_state), headers=_NO_STORE)
+
+
+@mcp.custom_route("/login/event", methods=["POST"])
+async def login_event(request: Request) -> Response:
+    try:
+        ev = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "bad json"}, status_code=400)
+    state = await asyncio.to_thread(_get_manager().remote_input, ev if isinstance(ev, dict) else {})
+    return JSONResponse(state, headers=_NO_STORE)
+
+
+@mcp.custom_route("/login/start", methods=["POST"])
+async def login_start(request: Request) -> Response:
+    try:
+        result = await asyncio.to_thread(_get_manager().start_login)
+    except (LoginError, ToolError) as e:
+        return JSONResponse({"error": str(e)[:300]}, headers=_NO_STORE)
+    return JSONResponse(result, headers=_NO_STORE)
 
 
 # --- Data tools -------------------------------------------------------------

@@ -55,6 +55,12 @@ class CaptchaRequired(LoginError):
     pass
 
 
+CAPTCHA_MESSAGE = (
+    "Huawei requires a captcha. Open the /login page of this server in your browser, "
+    "solve the captcha there (and enter the SMS code if asked), then call login_status."
+)
+
+
 class CodeRequired(LoginError):
     pass
 
@@ -171,6 +177,9 @@ class LoginManager:
             self._region_hint = region
 
     def _captcha_visible(self, page: Page) -> bool:
+        body = self._safe(lambda: page.inner_text("body"), "") or ""
+        if "complete verification" in body.lower() or "drag the pieces" in body.lower():
+            return True
         for sel in ("[class*=yidun]", "iframe[src*=captcha]", "#capaccount"):
             el = self._safe(lambda s=sel: page.query_selector(s))
             if el and self._safe(el.is_visible):
@@ -298,18 +307,21 @@ class LoginManager:
             if self._too_many_attempts(page):
                 raise LoginError("Huawei is rate-limiting logins ('Too many attempts'); wait a while and retry")
             if self._captcha_visible(page):
-                raise CaptchaRequired("Huawei requires a captcha; log in via browser once")
+                self._pending_page = page  # keep it open: solve it on the /login page
+                raise CaptchaRequired(CAPTCHA_MESSAGE)
             if self._code_field_visible(page):
                 # The verify modal does NOT auto-send; request the SMS explicitly.
                 self._safe(lambda: self._click_exact(page, "Get code"))
                 page.wait_for_timeout(1500)
                 if self._captcha_visible(page):
-                    raise CaptchaRequired("Huawei requires a captcha; log in via browser once")
+                    self._pending_page = page
+                    raise CaptchaRequired(CAPTCHA_MESSAGE)
                 self._pending_page = page  # parked at verify modal
                 raise CodeRequired("SMS verification required; call start_login/submit_sms_code")
             if tok := self._read_token(page):
                 self._token = tok
                 return tok
+        self._pending_page = page  # let a human look at it on the /login page
         raise LoginError("Silent login did not produce a token. " + self._page_snapshot(page))
 
     def _page_snapshot(self, page: Page) -> str:
@@ -361,6 +373,59 @@ class LoginManager:
                 raise LoginError("Code accepted but no token; the code may be wrong or expired")
             return {"status": "logged_in", "expires_in_seconds": round(tok.expires_at - time.time())}
         return self._run(_impl)
+
+    # --- remote control (used by the /login page so a human can solve a captcha) ---
+
+    def remote_screenshot(self) -> bytes | None:
+        """PNG of the page parked by the last login attempt, if any."""
+        def _impl() -> bytes | None:
+            page = self._pending_page
+            if page is None:
+                return None
+            return self._safe(lambda: page.screenshot(type="png"))
+        return self._run(_impl)
+
+    def remote_input(self, ev: dict) -> dict:
+        """Forward one mouse/keyboard event from the /login page to the parked page."""
+        def _impl() -> dict:
+            page = self._pending_page
+            if page is None:
+                return {"state": "idle", "logged_in": bool(self._token and self._token.valid)}
+            kind = ev.get("type")
+            x, y = float(ev.get("x", 0)), float(ev.get("y", 0))
+            if kind == "move":
+                page.mouse.move(x, y)
+            elif kind == "down":
+                page.mouse.move(x, y)
+                page.mouse.down()
+            elif kind == "up":
+                page.mouse.move(x, y)
+                page.mouse.up()
+            elif kind == "click":
+                page.mouse.click(x, y)
+            elif kind == "text":
+                page.keyboard.type(str(ev.get("text", ""))[:64])
+            elif kind == "key":
+                page.keyboard.press(str(ev.get("key", "Enter")))
+            return self._remote_state(page)
+        return self._run(_impl)
+
+    def remote_state(self) -> dict:
+        def _impl() -> dict:
+            page = self._pending_page
+            if page is None:
+                return {"state": "idle", "logged_in": bool(self._token and self._token.valid)}
+            return self._remote_state(page)
+        return self._run(_impl)
+
+    def _remote_state(self, page: Page) -> dict:
+        self._safe(lambda: self._click_exact(page, "TRUST"))  # "Trust this browser?" dialog
+        if tok := self._read_token(page):
+            self._token = tok
+            self._pending_page = None
+            return {"state": "logged_in", "logged_in": True,
+                    "expires_in_seconds": round(tok.expires_at - time.time())}
+        return {"state": "pending", "logged_in": False}
 
     def _wait_token(self, page: Page, tries: int) -> Token | None:
         for _ in range(tries):
